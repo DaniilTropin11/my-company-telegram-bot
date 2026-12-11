@@ -1,0 +1,30 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+service-account*.json
+credentials*.json
+token.json
+
+# Build and test artifacts
+build/
+dist/
+*.egg-info/
+htmlcov/
+.coverage*
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

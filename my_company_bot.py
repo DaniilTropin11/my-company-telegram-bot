@@ -1,14 +1,17 @@
-import os
-import logging
-import threading
-import asyncio
-from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
-import gspread
-from google.oauth2.service_account import Credentials
 import json
+import logging
+import os
+import threading
 from datetime import datetime
+
+import gspread
+from dotenv import load_dotenv
+from flask import Flask
+from google.oauth2.service_account import Credentials
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+load_dotenv()
 
 # ==============================
 # 🔌 FLASK SERVER FOR RENDER HEALTH
@@ -25,28 +28,22 @@ def health():
 
 def run_flask():
     port = int(os.environ.get('PORT', 10000))
-    app.run(host='0.0.0.0', port=port)
+    app.run(host='0.0.0.0', port=port, use_reloader=False)
 
-print("🚀 Запускаем Flask-сервер для здоровья...")
-flask_thread = threading.Thread(target=run_flask)
-flask_thread.daemon = True
-flask_thread.start()
-
-# ==============================
-# 🎛️ LOGGING & CONFIG
-# ==============================
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
 logger = logging.getLogger(__name__)
 
-TOKEN = os.getenv("BOT_TOKEN")
-if not TOKEN:
-    logger.error("❌ BOT_TOKEN не задан!")
-    exit(1)
+USERS_SHEET = None
+TESTS_SHEET = None
 
-ADMIN_ID = 397090905
+
+def start_health_server():
+    """Start the HTTP endpoints used by the hosting health check."""
+    thread = threading.Thread(
+        target=run_flask,
+        name="health-server",
+        daemon=True,
+    )
+    thread.start()
 
 # ==============================
 # 📊 GOOGLE SHEETS INTEGRATION
@@ -124,9 +121,6 @@ def get_or_create_worksheet(spreadsheet, sheet_name, headers):
     except Exception as e:
         logger.error(f"❌ Ошибка работы с листом '{sheet_name}': {e}")
         return None
-
-# Инициализируем Google Таблицы
-USERS_SHEET, TESTS_SHEET = init_google_sheets()
 
 # ==============================
 # 🧠 USER STATE & TESTS
@@ -286,7 +280,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "3️⃣ Согласуйте способ доставки и сроки.\n"
             "4️⃣ Создайте заказ в CRM-системе.\n"
             "5️⃣ Отправьте клиенту подтверждение (SMS/email).\n\n"
-            "*Видео-инструкция:* https://youtu.be/example"
+            "Видео-инструкция пока не добавлена."
         )
         keyboard = [
             [InlineKeyboardButton("✅ Пройти тест", callback_data='start_test_order')],
@@ -305,7 +299,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "3️⃣ Передайте посылку службе доставки.\n"
             "4️⃣ Отсканируйте трек-номер и внесите в систему.\n"
             "5️⃣ Уведомите клиента о передаче заказа.\n\n"
-            "*Видео-инструкция:* https://youtu.be/example"
+            "Видео-инструкция пока не добавлена."
         )
         keyboard = [
             [InlineKeyboardButton("✅ Пройти тест", callback_data='start_test_shipping')],
@@ -327,26 +321,43 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_test_question(update, context, user_id)
 
     # 📝 Ответ на вопрос теста
-    elif query.data.startswith('answer_'):
-        parts = query.data.split('_')
-        if len(parts) >= 4:
-            test_key = parts[1]
-            q_index = int(parts[2])
-            is_correct = parts[3] == '1'
-            
-            if user_id in USER_STATE and 'test' in USER_STATE[user_id]:
-                user_test = USER_STATE[user_id]['test']
-                user_test['answers'].append(is_correct)
-                
-                if is_correct:
-                    user_test['score'] += 1
-                
-                # Следующий вопрос или результат
-                user_test['current_question'] += 1
-                if user_test['current_question'] < len(TESTS[test_key]['questions']):
-                    await send_test_question(update, context, user_id)
-                else:
-                    await show_test_result(update, context, user_id)
+    elif query.data.startswith("answer:"):
+        parts = query.data.split(":")
+        if len(parts) != 4:
+            return
+
+        _, test_key, question_number, answer_number = parts
+        try:
+            question_index = int(question_number)
+            answer_index = int(answer_number)
+        except ValueError:
+            return
+
+        user_state = USER_STATE.get(user_id, {})
+        user_test = user_state.get("test")
+        if test_key not in TESTS or not user_test or user_test.get("key") != test_key:
+            return
+        if question_index != user_test.get("current_question"):
+            return
+
+        questions = TESTS[test_key]["questions"]
+        if question_index < 0 or question_index >= len(questions):
+            return
+
+        question = questions[question_index]
+        if answer_index < 0 or answer_index >= len(question["options"]):
+            return
+
+        is_correct = answer_index == question["correct"]
+        user_test["answers"].append(is_correct)
+        if is_correct:
+            user_test["score"] += 1
+
+        user_test["current_question"] += 1
+        if user_test["current_question"] < len(questions):
+            await send_test_question(update, context, user_id)
+        else:
+            await show_test_result(update, context, user_id)
 
     # ℹ️ О боте
     elif query.data == 'about':
@@ -376,7 +387,7 @@ async def send_test_question(update: Update, context: ContextTypes.DEFAULT_TYPE,
     
     keyboard = []
     for i, option in enumerate(question_data['options']):
-        callback_data = f"answer_{test_key}_{q_index}_{'1' if i == question_data['correct'] else '0'}"
+        callback_data = f"answer:{test_key}:{q_index}:{i}"
         keyboard.append([InlineKeyboardButton(option, callback_data=callback_data)])
     
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -508,19 +519,29 @@ def save_test_result_to_sheet(user_id: int, fio: str, test_name: str, score: int
         return False
 
 # ==============================
-# 🚀 MAIN FUNCTION
+# APPLICATION ENTRY POINT
 # ==============================
 def main():
-    logger.info("🚀 Запуск Бота обучения партнёров ПВЗ...")
-    
-    # Проверяем инициализацию Google Sheets
+    global USERS_SHEET, TESTS_SHEET
+
+    logging.basicConfig(
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        level=logging.INFO,
+    )
+
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise SystemExit("Переменная BOT_TOKEN не задана. Укажите её в .env или окружении.")
+
+    start_health_server()
+    USERS_SHEET, TESTS_SHEET = init_google_sheets()
+
     if USERS_SHEET and TESTS_SHEET:
-        logger.info("✅ Google Таблицы готовы к работе")
+        logger.info("Google Sheets готовы к работе")
     else:
-        logger.warning("⚠️ Google Таблицы не инициализированы - данные будут сохраняться только локально")
-    
-    # Создаем application с обработкой ошибок
-    application = Application.builder().token(TOKEN).build()
+        logger.warning("Google Sheets не настроены; данные доступны только до перезапуска процесса")
+
+    application = Application.builder().token(token).build()
 
     # Обработчики
     application.add_handler(CommandHandler("start", start))
@@ -531,23 +552,19 @@ def main():
 
     # Обработчик ошибок
     async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        logger.error(f"❌ Ошибка: {context.error}")
-        
-    application.add_error_handler(error_handler)
+        logger.error("Ошибка обработки update", exc_info=context.error)
 
-    logger.info("✅ Бот готов к работе!")
-    
-    # Запускаем с обработкой конфликтов
+    application.add_error_handler(error_handler)
+    logger.info("Бот запущен")
+
     try:
         application.run_polling(
             allowed_updates=Update.ALL_TYPES,
-            drop_pending_updates=True  # Важно: игнорируем старые updates
+            drop_pending_updates=True,
         )
-    except Exception as e:
-        logger.error(f"❌ Критическая ошибка: {e}")
-        # Ждем и перезапускаем
-        asyncio.sleep(5)
-        main()
+    except Exception:
+        logger.exception("Бот остановился из-за необработанной ошибки")
+        raise
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
