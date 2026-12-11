@@ -10,6 +10,7 @@ from flask import Flask
 from google.oauth2.service_account import Credentials
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+import storage
 
 load_dotenv()
 
@@ -58,7 +59,7 @@ def init_google_sheets():
         
         json_key = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
         if not json_key:
-            logger.error("❌ GOOGLE_SERVICE_ACCOUNT_JSON не задан!")
+            logger.info("Google Sheets отключены: GOOGLE_SERVICE_ACCOUNT_JSON не задан")
             return None, None
         
         try:
@@ -72,7 +73,7 @@ def init_google_sheets():
         
         sheet_url = os.getenv("GOOGLE_SHEET_URL")
         if not sheet_url:
-            logger.error("❌ GOOGLE_SHEET_URL не задан!")
+            logger.info("Google Sheets отключены: GOOGLE_SHEET_URL не задан")
             return None, None
         
         # Открываем таблицу
@@ -175,12 +176,21 @@ TESTS = {
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_id = user.id
+    USER_STATE.pop(user_id, None)
+    user_state = get_user_state(user_id)
 
     if is_user_registered(user_id):
+        storage.touch_user(user_id)
         await show_main_menu(update, context)
+        if "test" in USER_STATE[user_id]:
+            await send_test_question(update, context, user_id)
     else:
-        USER_STATE[user_id] = {"state": "awaiting_fio"}
-        await update.message.reply_text("👋 Добро пожаловать!\nПожалуйста, введите ваше ФИО:")
+        if user_state.get("state") == "awaiting_city":
+            await update.message.reply_text("Продолжим регистрацию. Введите город вашего ПВЗ:")
+        else:
+            USER_STATE[user_id] = {"state": "awaiting_fio"}
+            storage.save_user_progress(user_id, USER_STATE[user_id])
+            await update.message.reply_text("👋 Добро пожаловать!\nПожалуйста, введите ваше ФИО:")
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     help_text = (
@@ -212,39 +222,35 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_id = user.id
     text = update.message.text.strip()
+    user_state = get_user_state(user_id)
 
-    if user_id not in USER_STATE:
+    if not user_state.get("state"):
         await update.message.reply_text("Пожалуйста, начните с команды /start")
         return
 
-    state = USER_STATE[user_id].get("state")
+    state = user_state.get("state")
 
     if state == "awaiting_fio":
-        USER_STATE[user_id]["fio"] = text
-        USER_STATE[user_id]["state"] = "awaiting_city"
+        user_state["fio"] = text
+        user_state["state"] = "awaiting_city"
+        storage.save_user_progress(user_id, user_state)
         await update.message.reply_text(f"Спасибо, {text}!\nТеперь введите город вашего ПВЗ:")
 
     elif state == "awaiting_city":
-        USER_STATE[user_id]["city"] = text
-        USER_STATE[user_id]["username"] = user.username or "unknown"
-        
-        # Сохраняем пользователя в Google Таблицу
-        if save_user_to_sheet(user_id, USER_STATE[user_id]):
-            await update.message.reply_text(
-                f"✅ Регистрация завершена!\n\n"
-                f"ФИО: {USER_STATE[user_id]['fio']}\n"
-                f"Город ПВЗ: {text}\n\n"
-                f"Теперь вы можете приступить к обучению!"
-            )
-            await show_main_menu(update, context)
-        else:
-            await update.message.reply_text(
-                "✅ Регистрация завершена локально!\n\n"
-                f"ФИО: {USER_STATE[user_id]['fio']}\n"
-                f"Город ПВЗ: {text}\n\n"
-                "Теперь вы можете приступить к обучению!"
-            )
-            await show_main_menu(update, context)
+        user_state["city"] = text
+        user_state["username"] = user.username or "unknown"
+        user_state["state"] = "registered"
+        storage.save_user(user_id, user_state["username"], user_state["fio"], text)
+        storage.save_user_progress(user_id, user_state)
+        save_user_to_sheet(user_id, user_state)
+
+        await update.message.reply_text(
+            f"✅ Регистрация завершена!\n\n"
+            f"ФИО: {user_state['fio']}\n"
+            f"Город ПВЗ: {text}\n\n"
+            "Теперь вы можете приступить к обучению!"
+        )
+        await show_main_menu(update, context)
 
 # ==============================
 # 🖱️ CALLBACK HANDLER (Buttons)
@@ -254,6 +260,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     user = update.effective_user
     user_id = user.id
+    get_user_state(user_id)
 
     # Проверка регистрации
     if not is_user_registered(user_id) and query.data not in ['back_to_main']:
@@ -318,6 +325,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 'score': 0,
                 'answers': []
             }
+            storage.save_user_progress(user_id, USER_STATE[user_id])
             await send_test_question(update, context, user_id)
 
     # 📝 Ответ на вопрос теста
@@ -354,6 +362,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_test["score"] += 1
 
         user_test["current_question"] += 1
+        storage.save_user_progress(user_id, user_state)
         if user_test["current_question"] < len(questions):
             await send_test_question(update, context, user_id)
         else:
@@ -406,11 +415,25 @@ async def show_test_result(update: Update, context: ContextTypes.DEFAULT_TYPE, u
     total_questions = len(TESTS[test_key]['questions'])
     score = user_test['score']
     
-    # Сохраняем результат в Google Таблицу
-    if 'fio' in USER_STATE[user_id]:
+    completed_state = dict(USER_STATE[user_id])
+    completed_state.pop('test', None)
+    completed_state['state'] = 'registered'
+    storage.complete_test(
+        user_id=user_id,
+        test_key=test_key,
+        test_name=TESTS[test_key]['title'],
+        score=score,
+        max_score=total_questions,
+        answers=user_test['answers'],
+        state=completed_state,
+    )
+    USER_STATE[user_id] = completed_state
+
+    # Сохраняем дополнительную копию результата в Google Таблице.
+    if 'fio' in completed_state:
         save_test_result_to_sheet(
             user_id=user_id,
-            fio=USER_STATE[user_id]['fio'],
+            fio=completed_state['fio'],
             test_name=TESTS[test_key]['title'],
             score=score,
             max_score=total_questions,
@@ -457,21 +480,60 @@ async def show_main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.callback_query.edit_message_text(text, reply_markup=reply_markup)
 
 def is_user_registered(user_id: int) -> bool:
-    """Проверяет, зарегистрирован ли пользователь"""
+    """Check SQLite first and import a legacy Google Sheets profile if needed."""
+    if storage.is_user_registered(user_id):
+        return True
+
     if USERS_SHEET:
         try:
-            cell = USERS_SHEET.find(str(user_id))
-            return cell is not None
+            cell = USERS_SHEET.find(str(user_id), in_column=1)
+            if cell is None:
+                return False
+
+            row = USERS_SHEET.row_values(cell.row)
+            if len(row) < 4:
+                logger.warning("Пропускаю неполную запись пользователя из Google Sheets")
+                return False
+
+            user_data = {
+                "state": "registered",
+                "username": row[1] or "unknown",
+                "fio": row[2],
+                "city": row[3],
+            }
+            storage.save_user(user_id, user_data["username"], user_data["fio"], user_data["city"])
+            storage.save_user_progress(user_id, user_data)
+            USER_STATE[user_id] = user_data
+            logger.info("Импортировал профиль пользователя из Google Sheets в SQLite")
+            return True
         except Exception as e:
-            logger.error(f"❌ Ошибка поиска пользователя в таблице: {e}")
-    
-    # Fallback на временное хранилище
-    return user_id in USER_STATE and "city" in USER_STATE[user_id]
+            logger.error(f"Ошибка импорта пользователя из Google Sheets: {e}")
+    return False
+
+
+def get_user_state(user_id: int) -> dict:
+    """Load a user's saved registration or in-progress test state."""
+    if user_id not in USER_STATE:
+        state = storage.load_user_progress(user_id)
+        if state is None:
+            user = storage.get_user(user_id)
+            state = (
+                {
+                    "state": "registered",
+                    "username": user["username"],
+                    "fio": user["full_name"],
+                    "city": user["city"],
+                }
+                if user
+                else {}
+            )
+        USER_STATE[user_id] = state
+    return USER_STATE[user_id]
 
 def save_user_to_sheet(user_id: int, user_data: dict) -> bool:
     """Сохраняет пользователя в Google Таблицу"""
     if not USERS_SHEET:
-        logger.error("❌ USERS_SHEET не инициализирован")
+        logger.debug("Google Sheets отключены; профиль сохранён в SQLite")
         return False
     
     try:
@@ -497,7 +559,7 @@ def save_user_to_sheet(user_id: int, user_data: dict) -> bool:
 def save_test_result_to_sheet(user_id: int, fio: str, test_name: str, score: int, max_score: int, answers: list) -> bool:
     """Сохраняет результат теста в Google Таблицу"""
     if not TESTS_SHEET:
-        logger.error("❌ TESTS_SHEET не инициализирован")
+        logger.debug("Google Sheets отключены; результат сохранён в SQLite")
         return False
     
     try:
@@ -533,13 +595,14 @@ def main():
     if not token:
         raise SystemExit("Переменная BOT_TOKEN не задана. Укажите её в .env или окружении.")
 
+    storage.initialize_database()
     start_health_server()
     USERS_SHEET, TESTS_SHEET = init_google_sheets()
 
     if USERS_SHEET and TESTS_SHEET:
-        logger.info("Google Sheets готовы к работе")
+        logger.info("SQLite настроена; Google Sheets включены как дополнительное хранилище")
     else:
-        logger.warning("Google Sheets не настроены; данные доступны только до перезапуска процесса")
+        logger.info("SQLite настроена; Google Sheets отключены")
 
     application = Application.builder().token(token).build()
 

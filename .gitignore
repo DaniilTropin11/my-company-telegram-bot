@@ -16,6 +16,15 @@ service-account*.json
 credentials*.json
 token.json
 
+# Local SQLite databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+
 # Build and test artifacts
 build/
 dist/
